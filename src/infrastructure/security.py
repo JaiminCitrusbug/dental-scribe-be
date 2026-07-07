@@ -37,9 +37,9 @@ def create_access_token(subject: str) -> str:
     )
 
 
-def create_refresh_token(subject: str) -> str:
+def create_refresh_token(subject: str, version: int = 0) -> str:
     return _encode(
-        {"sub": subject, "type": "refresh"},
+        {"sub": subject, "type": "refresh", "ver": version},
         timedelta(minutes=settings.refresh_token_expire_minutes),
     )
 

@@ -6,10 +6,12 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from slowapi.errors import RateLimitExceeded
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from config.env_config import settings
 from src.infrastructure.middlewares.custom_exception import CustomErrorHandlingMiddleware
+from src.infrastructure.rate_limit import limiter, rate_limit_handler
 from src.infrastructure.middlewares.http_exception import http_exception_handler
 from src.infrastructure.middlewares.request_validator_exception import (
     validation_exception_handler,
@@ -22,12 +24,19 @@ logger = get_logger()
 
 
 def create_app() -> FastAPI:
+    # API docs are exposed only in debug/non-production so schemas aren't public in prod.
+    docs_enabled = settings.debug
     app = FastAPI(
         title=settings.app_name,
         version="0.1.0",
-        docs_url="/docs",
-        redoc_url="/redoc",
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url="/redoc" if docs_enabled else None,
+        openapi_url="/openapi.json" if docs_enabled else None,
     )
+
+    # Rate limiting (slowapi): the limiter is read from app.state by the route decorators.
+    app.state.limiter = limiter
+    app.add_exception_handler(RateLimitExceeded, rate_limit_handler)
 
     # Cross-cutting middleware (catch-all first so it wraps everything).
     app.add_middleware(CustomErrorHandlingMiddleware)

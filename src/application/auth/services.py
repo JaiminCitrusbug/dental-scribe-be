@@ -58,7 +58,7 @@ class AuthAppServices:
         subject = str(clinic.id)
         return {
             "access_token": create_access_token(subject),
-            "refresh_token": create_refresh_token(subject),
+            "refresh_token": create_refresh_token(subject, clinic.token_version),
             "token_type": "bearer",
         }
 
@@ -69,7 +69,24 @@ class AuthAppServices:
         clinic = await self.clinics.get_by_id(uuid.UUID(claims["sub"]))
         if clinic is None or not clinic.is_active:
             raise HTTPException(status_code=401, detail=Messages.INVALID_TOKEN)
+        # Reject refresh tokens issued before the last logout (revocation).
+        if claims.get("ver") != clinic.token_version:
+            raise HTTPException(status_code=401, detail=Messages.INVALID_TOKEN)
         return self.create_tokens(clinic)
+
+    async def logout_by_refresh(self, refresh_token: str | None) -> None:
+        """Revoke all refresh tokens for the clinic identified by this token."""
+        if not refresh_token:
+            return
+        try:
+            claims = decode_token(refresh_token)
+        except HTTPException:
+            return
+        if claims.get("type") != "refresh":
+            return
+        clinic = await self.clinics.get_by_id(uuid.UUID(claims["sub"]))
+        if clinic is not None:
+            await self.clinics.increment_token_version(clinic)
 
     async def forgot_password(self, email: str) -> None:
         clinic = await self.clinics.get_by_email(email)

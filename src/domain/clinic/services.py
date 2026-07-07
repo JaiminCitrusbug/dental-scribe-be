@@ -39,6 +39,11 @@ class ClinicDomainServices:
         clinic.password_hash = password_hash
         await self.session.flush()
 
+    async def increment_token_version(self, clinic: Clinic) -> None:
+        """Revoke all outstanding refresh tokens (e.g. on logout)."""
+        clinic.token_version = (clinic.token_version or 0) + 1
+        await self.session.flush()
+
     async def update_profile(
         self, clinic: Clinic, clinic_name: str, contact_name: str
     ) -> Clinic:

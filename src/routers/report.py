@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import uuid
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from config.db_connection import get_db_session
@@ -15,6 +15,7 @@ from src.constants.common import DEFAULT_PAGE, DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE
 from src.domain.clinic.models import Clinic
 from src.domain.report.models import Report, Summary
 from src.infrastructure.custom_response import CustomResponse
+from src.infrastructure.rate_limit import limiter
 from src.schemas.report import ReportResponse
 
 router = APIRouter(prefix="/reports", tags=["reports"])
@@ -29,7 +30,9 @@ def _report_dict(report: Report, summary: Summary | None, extra: dict) -> dict:
 
 
 @router.post("/sessions/{session_id}/generate")
+@limiter.limit("15/minute")
 async def generate_report(
+    request: Request,
     session_id: uuid.UUID,
     clinic: Clinic = Depends(get_current_clinic),
     session: AsyncSession = Depends(get_db_session),
@@ -41,7 +44,9 @@ async def generate_report(
 
 
 @router.post("/sessions/{session_id}/regenerate-summary")
+@limiter.limit("15/minute")
 async def regenerate_summary(
+    request: Request,
     session_id: uuid.UUID,
     clinic: Clinic = Depends(get_current_clinic),
     session: AsyncSession = Depends(get_db_session),
@@ -54,7 +59,9 @@ async def regenerate_summary(
 
 
 @router.post("/sessions/{session_id}/regenerate-care-report")
+@limiter.limit("15/minute")
 async def regenerate_care_report(
+    request: Request,
     session_id: uuid.UUID,
     clinic: Clinic = Depends(get_current_clinic),
     session: AsyncSession = Depends(get_db_session),

@@ -13,7 +13,7 @@ import math
 import time
 import uuid
 
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, Query, Request, WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException
 
@@ -25,6 +25,7 @@ from src.domain.clinic.models import Clinic
 from src.domain.scribe.models import ScribeSession
 from src.domain.scribe.services import ScribeDomainServices
 from src.infrastructure.custom_response import CustomResponse
+from src.infrastructure.rate_limit import limiter
 from src.infrastructure.security import decode_token
 from src.infrastructure.storage import get_storage_service
 from src.infrastructure.transcription import get_transcription_service
@@ -47,7 +48,9 @@ def _serialize(session: ScribeSession, patient_name: str | None = None) -> dict:
 
 
 @router.post("/sessions", status_code=201)
+@limiter.limit("30/minute")
 async def start_session(
+    request: Request,
     payload: ScribeSessionStart,
     clinic: Clinic = Depends(get_current_clinic),
     session: AsyncSession = Depends(get_db_session),

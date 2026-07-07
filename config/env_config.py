@@ -49,6 +49,14 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     refresh_token_expire_minutes: int = 60 * 24 * 7
 
+    # ---- Refresh-token cookie (httpOnly) ----
+    # In production set cookie_secure=true. If the API and frontend are on different
+    # sites (not sibling subdomains), set cookie_samesite="none" (requires secure=true).
+    refresh_cookie_name: str = "ds_refresh"
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
+    cookie_domain: str | None = None
+
     # ---- CORS (comma-separated) ----
     allow_origins: str = "http://localhost:5173"
 
