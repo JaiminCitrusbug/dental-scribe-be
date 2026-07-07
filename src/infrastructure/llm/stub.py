@@ -24,19 +24,27 @@ class StubLLM(LLMService):
         json_mode: bool = False,
     ) -> str:
         if json_mode:
-            # Report-shaped placeholder so the pipeline runs end-to-end in TEST.
+            # Report-shaped placeholders so the two-call pipeline runs end-to-end in TEST.
+            if "gap analysis" in system.lower():
+                # Call B - Section 2 (missed considerations).
+                return json.dumps(
+                    {
+                        "aftercare": ["[TEST] Aftercare step the doctor did not mention."],
+                        "preventive_care": ["[TEST] Preventive recommendation (e.g. fluoride, hygiene)."],
+                        "follow_up": ["[TEST] Suggested follow-up / recall visit with timing."],
+                        "warning_signs": ["[TEST] Symptom that should prompt a return."],
+                        "clinic_offerings": ["[TEST] Recommended service to schedule (e.g. 6-month cleaning)."],
+                    }
+                )
+            # Call A - Section 1 (what the doctor communicated).
             return json.dumps(
                 {
                     "has_report": True,
                     "topics": ["general dental care"],
                     "chief_concern": "[TEST] Reason for visit inferred from the conversation.",
-                    "assessment": "[TEST] Clinical findings and assessment.",
+                    "assessment": "[TEST] Clinical findings and assessment stated by the doctor.",
                     "treatment": "[TEST] Treatment discussed or performed during the visit.",
-                    "precautions": ["[TEST] Follow the aftercare advice given during your visit."],
-                    "recommendations": ["[TEST] Attend the next appointment your dentist recommends."],
-                    "offerings": ["[TEST] Schedule a routine cleaning and check-up every 6 months."],
-                    "follow_up": "[TEST] As advised by your clinic.",
-                    "warning_signs": ["[TEST] Severe or worsening pain, swelling, or bleeding."],
+                    "recommendations": ["[TEST] Instruction the doctor actually gave during the visit."],
                 }
             )
         return (

@@ -1,14 +1,23 @@
-"""LLM-driven summary + clinical care report generation.
+"""LLM + KB two-section care report generation.
 
-The transcript is the primary source of truth; the knowledge base only provides
-supporting medical context (never copied verbatim). Nothing is pre-selected -
-the treatments/diagnoses are inferred from the conversation.
+The report's value is a transcript-vs-knowledge-base gap analysis. It has two
+clearly separated sections:
 
-  1. Summary  : concise bullet points of the key discussion (LLM, transcript only).
-  2. Retrieve : relevant KB context by similarity to the whole conversation.
-  3. Report   : the LLM analyzes the transcript (+ summary + KB context) and fills
-                only the relevant clinical fields, enriched by the KB.
-  4. Thin talk: too little was said -> summary only, no fabricated report.
+  Section 1  Doctor's Recommendations       - ONLY what the doctor communicated,
+                                              derived directly from the transcript.
+  Section 2  Additional Recommendations     - standard-of-care guidance for the
+             / Missed Considerations          identified procedures/conditions that
+                                              the doctor did NOT mention, produced by
+                                              comparing the transcript against the KB.
+
+Pipeline:
+  1. Summary      : concise bullet points of the discussion (LLM, transcript only).
+  2. Call A       : transcript-only extraction -> topics + Section 1. No KB in
+                    context, so it cannot leak KB guidance into the doctor's section.
+  3. Retrieval    : topic-aware - retrieve KB guidance per identified topic, merged.
+  4. Call B       : transcript + Section 1 + KB -> Section 2 (the gap). Never repeats
+                    what the doctor said, never copies the KB verbatim.
+  5. Thin talk    : too little discussed -> summary only, no fabricated report.
 """
 
 from __future__ import annotations
@@ -41,24 +50,48 @@ SUMMARY_SYSTEM = (
     "transcript; never add anything that was not discussed. Return ONLY the bullet lines."
 )
 
-REPORT_SYSTEM = (
-    "You are a dental clinical assistant producing a structured post-visit care report. You are "
-    "given the visit transcript, a summary, and reference material from a dental knowledge base.\n\n"
-    "The TRANSCRIPT is the primary source of truth. Analyze it to identify the patient's concerns, "
-    "symptoms, findings, procedures discussed or performed, diagnoses, and recommendations. A visit "
-    "may involve MULTIPLE topics - cover all of them. Use the knowledge base ONLY to enrich and add "
-    "accurate medical context to the fields; NEVER copy it verbatim and NEVER add care for anything "
-    "that was not part of this conversation.\n\n"
-    "Fill ONLY the fields that are relevant to what actually happened - leave a field empty (empty "
-    "string or empty array) if the conversation does not support it. If the conversation is too brief "
-    "or lacks clinical detail to produce a meaningful report (e.g. a request with no diagnosis, "
-    "treatment, or guidance actually discussed), set has_report to false and leave the fields empty.\n\n"
-    "Return ONLY a JSON object with keys: has_report (boolean), topics (array of short labels of the "
-    "procedures/conditions actually discussed), chief_concern (string), assessment (string: clinical "
-    "findings and diagnosis), treatment (string: what was performed or planned this visit), precautions "
-    "(array), recommendations (array: next steps), offerings (array: recommended continued-care / "
-    "follow-up treatments to schedule), follow_up (string: when to return, or empty), warning_signs "
-    "(array). Write clearly for patients while keeping correct dental terms, specific to THIS visit."
+# Call A - transcript ONLY. Captures what the doctor actually communicated.
+DOCTOR_SYSTEM = (
+    "You are a dental clinical assistant. Read the visit transcript and capture ONLY what the "
+    "doctor actually communicated during this consultation. This is the DOCTOR'S section - every "
+    "item must come directly from the transcript. Do NOT add standard advice, do NOT infer, do NOT "
+    "include anything the doctor did not actually say.\n\n"
+    "A visit may cover MULTIPLE procedures or conditions - capture all of them. If the conversation "
+    "is too brief or lacks any real diagnosis, treatment, or guidance to document, set has_report to "
+    "false.\n\n"
+    "Return ONLY a JSON object with keys: has_report (boolean); topics (array of short labels for the "
+    "procedures/conditions actually discussed, e.g. \"root canal\", \"braces\", \"gum disease\"); "
+    "chief_concern (string: why the patient came, as discussed); assessment (string: the findings / "
+    "diagnosis the doctor stated); treatment (string: what was performed or planned this visit); "
+    "recommendations (array: the specific instructions, aftercare, precautions, or follow-up the "
+    "DOCTOR actually gave - empty array if none were stated). Write clearly for patients while keeping "
+    "correct dental terms. Never include guidance the doctor did not mention."
+)
+
+# Call B - transcript + Section 1 + KB. Finds the MISSED considerations (the gap).
+GAP_SYSTEM = (
+    "You are a dental clinical assistant performing a gap analysis. You are given: the visit "
+    "transcript, a structured record of what the DOCTOR ALREADY COMMUNICATED, and reference clinical "
+    "guidance from a dental knowledge base for the relevant procedures/conditions.\n\n"
+    "Your job is to identify ADDITIONAL RECOMMENDATIONS - clinically relevant, standard-of-care "
+    "guidance for this patient's specific situation that the doctor did NOT mention. These are the "
+    "MISSED considerations.\n\n"
+    "Rules:\n"
+    "- Compare the doctor's communicated items against the knowledge base guidance for the identified "
+    "topics.\n"
+    "- Include ONLY items the doctor did NOT already cover. Never repeat what the doctor said.\n"
+    "- NEVER copy the knowledge base verbatim. Write natural, contextual, patient-appropriate guidance "
+    "specific to THIS visit and the treatments/conditions actually involved.\n"
+    "- Base follow-up timing and clinic offerings on the actual clinical context - be specific when the "
+    "guidance supports it (e.g. crown placement in a few weeks, 6-month recall, annual exam). Reflect ALL "
+    "the conditions discussed, not a single assumed pathway.\n"
+    "- Leave a group empty if nothing relevant is missing.\n\n"
+    "Return ONLY a JSON object with keys: aftercare (array: aftercare/precautions not mentioned), "
+    "preventive_care (array: preventive recommendations not mentioned, e.g. fluoride, hygiene, "
+    "night-guard), follow_up (array: appropriate follow-up / recall visits not mentioned, with timing "
+    "when supported), warning_signs (array: symptoms that should prompt a return, if not mentioned), "
+    "clinic_offerings (array: appropriate follow-up treatments or services to schedule given the full "
+    "clinical context)."
 )
 
 
@@ -73,7 +106,7 @@ class ReportGenerationService:
     def _model_name(self) -> str:
         return settings.openai_model if settings.flow_for("llm") == "ACTIVE" else "test-stub"
 
-    async def generate(self, clinic: Clinic, session_id: uuid.UUID) -> tuple[Report, Summary]:
+    async def _require_transcript(self, clinic: Clinic, session_id: uuid.UUID):
         scribe_session = await self.scribe.get_session(clinic.id, session_id)
         if scribe_session is None:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -82,14 +115,44 @@ class ReportGenerationService:
             raise HTTPException(
                 status_code=400, detail="Session has no transcript to generate a report from."
             )
+        return scribe_session, transcript
 
-        # 1) Bullet summary (transcript only)
+    async def generate(self, clinic: Clinic, session_id: uuid.UUID) -> tuple[Report, Summary]:
+        scribe_session, transcript = await self._require_transcript(clinic, session_id)
         summary_text = await self._summarize(transcript)
         summary = await self.reports.upsert_summary(session_id, summary_text, self._model_name())
+        report = await self._build_report(clinic, scribe_session, transcript, summary_text)
+        return report, summary
 
-        # Too brief for a meaningful report -> summary only.
-        if len(transcript.split()) < settings.report_min_transcript_words:
-            report = await self.reports.upsert_report(
+    async def regenerate_summary(self, clinic: Clinic, session_id: uuid.UUID) -> Summary:
+        """Re-run only the bullet summary (transcript-only)."""
+        _, transcript = await self._require_transcript(clinic, session_id)
+        summary_text = await self._summarize(transcript)
+        return await self.reports.upsert_summary(session_id, summary_text, self._model_name())
+
+    async def regenerate_report(
+        self, clinic: Clinic, session_id: uuid.UUID
+    ) -> tuple[Report, Summary]:
+        """Re-run only the care report, reusing the existing summary (or making one)."""
+        scribe_session, transcript = await self._require_transcript(clinic, session_id)
+        summary = await self.reports.get_summary(session_id)
+        if summary is None:
+            summary_text = await self._summarize(transcript)
+            summary = await self.reports.upsert_summary(
+                session_id, summary_text, self._model_name()
+            )
+        report = await self._build_report(
+            clinic, scribe_session, transcript, summary.content or ""
+        )
+        return report, summary
+
+    async def _build_report(
+        self, clinic: Clinic, scribe_session, transcript: str, summary_text: str
+    ) -> Report:
+        session_id = scribe_session.id
+
+        async def summary_only() -> Report:
+            return await self.reports.upsert_report(
                 scribe_session_id=session_id,
                 clinic_id=clinic.id,
                 grounding_source="insufficient",
@@ -98,88 +161,127 @@ class ReportGenerationService:
                 model_name=self._model_name(),
                 disclaimer=None,
             )
-            return report, summary
 
-        # 2) Retrieve KB context by similarity to the conversation (no procedure filter).
-        query = f"{summary_text}\n{transcript}"
-        retrieval = await self.retrieval.retrieve(
-            procedure=None, query_text=query, k=settings.kb_context_chunks
+        # Too brief for a meaningful report -> summary only.
+        if len(transcript.split()) < settings.report_min_transcript_words:
+            return await summary_only()
+
+        # 1) Call A - what the doctor actually communicated (Section 1) + topics.
+        doc = await self._extract_doctor(transcript, summary_text)
+        if not doc or not doc.get("has_report", False):
+            return await summary_only()
+
+        topics = _as_list(doc.get("topics"))
+        doctor_section = {
+            "chief_concern": _as_text(doc.get("chief_concern")),
+            "assessment": _as_text(doc.get("assessment")),
+            "treatment": _as_text(doc.get("treatment")),
+            "recommendations": _as_list(doc.get("recommendations")),
+        }
+
+        # 2) Topic-aware KB retrieval (one query per topic, merged + deduped).
+        chunks, max_similarity = await self._retrieve_topic_aware(
+            topics, fallback_query=f"{summary_text}\n{transcript}"
         )
-        chunks = retrieval["chunks"]
-        max_similarity = retrieval["max_similarity"]
         kb_context = "\n\n".join(f"[{c.get('section') or 'info'}] {c['content']}" for c in chunks)
-        relevant_citations = [
+        citations = _dedupe(
             c["citation"]
             for c in chunks
             if c.get("citation") and c["similarity"] >= settings.kb_similarity_low
-        ]
+        )
 
-        # 3) LLM extracts the structured clinical report.
-        data = await self._generate_report_json(transcript, summary_text, kb_context)
+        # 3) Call B - gap analysis against the KB (Section 2).
+        gap = await self._gap_analysis(transcript, doctor_section, kb_context)
+        additional = {
+            "aftercare": _as_list(gap.get("aftercare")) if gap else [],
+            "preventive_care": _as_list(gap.get("preventive_care")) if gap else [],
+            "follow_up": _as_list(gap.get("follow_up")) if gap else [],
+            "warning_signs": _as_list(gap.get("warning_signs")) if gap else [],
+            "clinic_offerings": _as_list(gap.get("clinic_offerings")) if gap else [],
+        }
 
-        if not data or not data.get("has_report", False):
-            content: dict | None = None
-            grounding = "insufficient"
-        else:
-            content = {
-                "chief_concern": _as_text(data.get("chief_concern")),
-                "assessment": _as_text(data.get("assessment")),
-                "treatment": _as_text(data.get("treatment")),
-                "precautions": _as_list(data.get("precautions")),
-                "recommendations": _as_list(data.get("recommendations")),
-                "offerings": _as_list(data.get("offerings")),
-                "follow_up": _as_text(data.get("follow_up")),
-                "warning_signs": _as_list(data.get("warning_signs")),
-                "citations": relevant_citations[:8],
-            }
-            if not _has_any_content(content):
-                content, grounding = None, "insufficient"
-            else:
-                grounding = "kb" if max_similarity >= settings.kb_similarity_low else "llm_fallback"
-                topics = _as_list(data.get("topics"))
-                if topics:
-                    await self.scribe.set_procedure_type(
-                        scribe_session, ", ".join(topics)[:120]
-                    )
+        content = {
+            "topics": topics,
+            "doctor": doctor_section,
+            "additional": additional,
+            "citations": citations[:8],
+        }
 
-        report = await self.reports.upsert_report(
+        if not _has_any_content(content):
+            return await summary_only()
+
+        grounding = "kb" if max_similarity >= settings.kb_similarity_low else "llm_fallback"
+        if topics:
+            await self.scribe.set_procedure_type(scribe_session, ", ".join(topics)[:120])
+
+        return await self.reports.upsert_report(
             scribe_session_id=session_id,
             clinic_id=clinic.id,
             grounding_source=grounding,
             content=content,
-            max_similarity=max_similarity if content else None,
+            max_similarity=max_similarity,
             model_name=self._model_name(),
-            disclaimer=DISCLAIMER if content else None,
+            disclaimer=DISCLAIMER,
         )
-        return report, summary
 
     async def _summarize(self, transcript: str) -> str:
         text = await self.llm.complete(SUMMARY_SYSTEM, transcript, max_tokens=400, temperature=0.3)
         if text.startswith("[TEST LLM]") or not text.strip():
-            # Deterministic bullet fallback for TEST mode.
             sentences = [s.strip() for s in re.split(r"(?<=[.!?\n])\s+", transcript) if s.strip()]
             points = [f"- {s[:120]}" for s in sentences[:5]] or ["- Visit recorded."]
             return "\n".join(points)
-        # Normalize to clean bullet lines.
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         points = [f"- {re.sub(r'^[-*]\s*', '', ln).strip()}" for ln in lines if ln.strip("-* ")]
         return "\n".join(points) if points else "- Visit recorded."
 
-    async def _generate_report_json(
-        self, transcript: str, summary: str, kb_context: str
+    async def _extract_doctor(self, transcript: str, summary: str) -> dict | None:
+        user = f"TRANSCRIPT:\n{transcript}\n\nSUMMARY:\n{summary}"
+        raw = await self.llm.complete(
+            DOCTOR_SYSTEM, user, max_tokens=900, temperature=0.2, json_mode=True
+        )
+        return _parse_json(raw)
+
+    async def _gap_analysis(
+        self, transcript: str, doctor_section: dict, kb_context: str
     ) -> dict | None:
+        communicated = json.dumps(doctor_section, ensure_ascii=False, indent=2)
         user = (
             f"TRANSCRIPT:\n{transcript}\n\n"
-            f"SUMMARY:\n{summary}\n\n"
-            f"KNOWLEDGE BASE CONTEXT (supporting reference only):\n{kb_context or '(none)'}"
+            f"WHAT THE DOCTOR ALREADY COMMUNICATED:\n{communicated}\n\n"
+            f"KNOWLEDGE BASE GUIDANCE (reference only, never copy verbatim):\n{kb_context or '(none)'}"
         )
         raw = await self.llm.complete(
-            REPORT_SYSTEM, user, max_tokens=1400, temperature=0.2, json_mode=True
+            GAP_SYSTEM, user, max_tokens=1200, temperature=0.2, json_mode=True
         )
-        try:
-            return json.loads(raw)
-        except (json.JSONDecodeError, TypeError):
-            return None
+        return _parse_json(raw)
+
+    async def _retrieve_topic_aware(
+        self, topics: list[str], fallback_query: str
+    ) -> tuple[list[dict], float]:
+        queries = [t for t in topics if t.strip()] or [fallback_query]
+        seen: set = set()
+        merged: list[dict] = []
+        for q in queries:
+            result = await self.retrieval.retrieve(
+                procedure=None, query_text=q, k=settings.kb_context_chunks
+            )
+            for c in result["chunks"]:
+                key = (c.get("citation"), c["content"][:80])
+                if key in seen:
+                    continue
+                seen.add(key)
+                merged.append(c)
+        merged.sort(key=lambda c: c["similarity"], reverse=True)
+        merged = merged[: settings.kb_context_chunks + 4]
+        max_similarity = max((c["similarity"] for c in merged), default=0.0)
+        return merged, max_similarity
+
+
+def _parse_json(raw) -> dict | None:
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 def _as_text(value) -> str | None:
@@ -194,20 +296,27 @@ def _as_list(value) -> list[str]:
         return []
     if isinstance(value, str):
         return [value]
-    return [str(v) for v in value if str(v).strip()]
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _dedupe(values) -> list[str]:
+    seen: set = set()
+    out: list[str] = []
+    for v in values:
+        if v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
 
 
 def _has_any_content(content: dict) -> bool:
+    doctor = content.get("doctor") or {}
+    additional = content.get("additional") or {}
+    if any(
+        doctor.get(k) for k in ("chief_concern", "assessment", "treatment", "recommendations")
+    ):
+        return True
     return any(
-        content.get(k)
-        for k in (
-            "chief_concern",
-            "assessment",
-            "treatment",
-            "precautions",
-            "recommendations",
-            "offerings",
-            "follow_up",
-            "warning_signs",
-        )
+        additional.get(k)
+        for k in ("aftercare", "preventive_care", "follow_up", "warning_signs", "clinic_offerings")
     )

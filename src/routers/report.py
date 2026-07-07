@@ -40,6 +40,31 @@ async def generate_report(
     return CustomResponse.success(_report_dict(report, summary, extra), "Report generated")
 
 
+@router.post("/sessions/{session_id}/regenerate-summary")
+async def regenerate_summary(
+    session_id: uuid.UUID,
+    clinic: Clinic = Depends(get_current_clinic),
+    session: AsyncSession = Depends(get_db_session),
+):
+    app = ReportAppServices(session)
+    summary = await app.regenerate_summary(clinic, session_id)
+    report, _ = await app.get_for_session(clinic, session_id)
+    extra = await app.enrich(clinic.id, report)
+    return CustomResponse.success(_report_dict(report, summary, extra), "Summary regenerated")
+
+
+@router.post("/sessions/{session_id}/regenerate-care-report")
+async def regenerate_care_report(
+    session_id: uuid.UUID,
+    clinic: Clinic = Depends(get_current_clinic),
+    session: AsyncSession = Depends(get_db_session),
+):
+    app = ReportAppServices(session)
+    report, summary = await app.regenerate_report(clinic, session_id)
+    extra = await app.enrich(clinic.id, report)
+    return CustomResponse.success(_report_dict(report, summary, extra), "Care report regenerated")
+
+
 @router.get("/sessions/{session_id}")
 async def get_session_report(
     session_id: uuid.UUID,

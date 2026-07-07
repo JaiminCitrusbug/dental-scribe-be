@@ -32,6 +32,14 @@ class ReportAppServices:
     ) -> tuple[Report, Summary]:
         return await ReportGenerationService(self.session).generate(clinic, session_id)
 
+    async def regenerate_summary(self, clinic: Clinic, session_id: uuid.UUID) -> Summary:
+        return await ReportGenerationService(self.session).regenerate_summary(clinic, session_id)
+
+    async def regenerate_report(
+        self, clinic: Clinic, session_id: uuid.UUID
+    ) -> tuple[Report, Summary]:
+        return await ReportGenerationService(self.session).regenerate_report(clinic, session_id)
+
     async def get_for_session(
         self, clinic: Clinic, session_id: uuid.UUID
     ) -> tuple[Report, Summary | None]:
