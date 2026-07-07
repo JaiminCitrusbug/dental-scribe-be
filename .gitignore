@@ -216,3 +216,15 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# ---- DentalScribe project ----
+# Local storage (TEST flow) - audio/transcripts written here, never pushed
+storage/
+# Virtual environment
+.venv/
+
+
+DATABASE_SCHEMA.dbml
+
+scripts/
+
