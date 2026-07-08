@@ -1,0 +1,47 @@
+name: Deploy backend
+
+on:
+  push:
+    branches: [pre-develop]
+  workflow_dispatch:
+
+# Never let two deploys interleave on the box.
+concurrency:
+  group: deploy-backend
+  cancel-in-progress: false
+
+env:
+  COMPOSE_FILE: /opt/dental-scribe/docker-compose.yml
+
+jobs:
+  deploy:
+    # Self-hosted runner registered on the EC2 instance for this repo.
+    runs-on: self-hosted
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t dental-scribe-be:latest .
+
+      - name: Run DB migrations (RDS)
+        run: docker compose -f "$COMPOSE_FILE" run --rm --no-deps backend alembic upgrade head
+
+      - name: Restart backend
+        run: docker compose -f "$COMPOSE_FILE" up -d backend
+
+      - name: Wait for health
+        run: |
+          for i in $(seq 1 12); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' dental-scribe-be)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 5
+          done
+          echo "Backend did not become healthy" >&2
+          docker logs --tail 100 dental-scribe-be
+          exit 1
+
+      - name: Prune dangling images
+        if: always()
+        run: docker image prune -f

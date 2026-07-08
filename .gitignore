@@ -219,11 +219,10 @@ __marimo__/
 
 # ---- DentalScribe project ----
 # Local storage (TEST flow) - audio/transcripts written here, never pushed
-storage/
+/storage/
 # Virtual environment
 .venv/
 
 
 DATABASE_SCHEMA.dbml
-
 
