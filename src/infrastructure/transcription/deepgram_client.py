@@ -26,26 +26,6 @@ from src.utils.logging_config import get_logger
 logger = get_logger()
 
 
-def _split_by_speaker(words) -> list[tuple[object, str]]:
-    """Group consecutive diarized words into (speaker, text) runs.
-
-    Deepgram tags each WORD with a speaker; a single result can span a speaker
-    change. Grouping by consecutive speaker keeps those distinct instead of
-    labelling the whole result by the first word's speaker.
-    """
-    runs: list[list] = []  # [speaker, [word, ...]]
-    for w in words:
-        spk = getattr(w, "speaker", None)
-        text = (getattr(w, "punctuated_word", None) or getattr(w, "word", "") or "").strip()
-        if not text:
-            continue
-        if runs and runs[-1][0] == spk:
-            runs[-1][1].append(text)
-        else:
-            runs.append([spk, [text]])
-    return [(spk, " ".join(ws)) for spk, ws in runs]
-
-
 class DeepgramStreamingTranscriber(StreamingTranscriber):
     def __init__(self, api_key: str, model: str, encoding: str | None, sample_rate: int | None) -> None:
         self._api_key = api_key
@@ -100,33 +80,13 @@ class DeepgramStreamingTranscriber(StreamingTranscriber):
                     continue
                 is_final = bool(getattr(message, "is_final", False))
                 speech_final = bool(getattr(message, "speech_final", False))
-                if self._on_event is None:
-                    continue
-
+                speaker = None
                 words = getattr(alternatives[0], "words", None) or []
-                runs = _split_by_speaker(words) if (is_final and words) else []
-
-                if runs:
-                    # Emit one event per speaker run so a speaker change WITHIN a
-                    # single result is preserved (not collapsed onto word[0]'s speaker).
-                    for i, (spk, run_text) in enumerate(runs):
-                        if not run_text:
-                            continue
-                        await self._on_event(
-                            TranscriptEvent(
-                                text=run_text,
-                                is_final=True,
-                                speaker=f"speaker_{spk}" if spk is not None else None,
-                                # Only the last run closes a genuine end-of-utterance.
-                                speech_final=speech_final and i == len(runs) - 1,
-                            )
-                        )
-                else:
-                    # Interim (or no word-level info): emit as a single event.
-                    speaker = None
-                    if words:
-                        spk = getattr(words[0], "speaker", None)
-                        speaker = f"speaker_{spk}" if spk is not None else None
+                if words:
+                    spk = getattr(words[0], "speaker", None)
+                    if spk is not None:
+                        speaker = f"speaker_{spk}"
+                if self._on_event is not None:
                     await self._on_event(
                         TranscriptEvent(
                             text=transcript,
