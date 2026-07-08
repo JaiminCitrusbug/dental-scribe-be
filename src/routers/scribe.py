@@ -197,60 +197,45 @@ async def scribe_ws(websocket: WebSocket, session_id: uuid.UUID) -> None:
         await queue.put(event)
 
     async def drain() -> None:
-        """Aggregate fragments into utterances: append same-speaker text and only
-        close an entry on a speaker change or a genuine end-of-utterance."""
-        buffer: dict | None = None
+        """Persist each finalized result as its own transcript segment (no cross-result
+        merging), so every entry keeps its own diarized speaker label. Interim results are
+        streamed as live partials only. (Pre-aggregation behavior: more fragmented lines,
+        but speaker identification stays intact.)"""
         seq = start_seq
-
-        async def flush() -> None:
-            nonlocal buffer, seq
-            if buffer and buffer["text"].strip():
-                text = buffer["text"].strip()
-                async with session_factory() as db:
-                    await ScribeDomainServices(db).append_segment(
-                        scribe_session_id=session_id,
-                        sequence_index=seq,
-                        content=text,
-                        speaker_label=buffer["speaker"],
-                        word_count=len(text.split()),
-                    )
-                    await db.commit()
-                try:
-                    await websocket.send_json(
-                        {"type": "segment", "index": seq, "speaker": buffer["speaker"], "text": text}
-                    )
-                except Exception:
-                    pass
-                seq += 1
-            buffer = None
-
         while True:
             event = await queue.get()
             if event is None:
-                await flush()
                 break
 
             if not event.is_final:
-                speaker = buffer["speaker"] if buffer else event.speaker
-                partial = (f"{buffer['text']} " if buffer else "") + event.text
                 try:
                     await websocket.send_json(
-                        {"type": "partial", "speaker": speaker, "text": partial.strip()}
+                        {"type": "partial", "speaker": event.speaker, "text": event.text.strip()}
                     )
                 except Exception:
                     pass
                 continue
 
-            if buffer is None:
-                buffer = {"speaker": event.speaker, "text": event.text}
-            elif buffer["speaker"] == event.speaker:
-                buffer["text"] = f"{buffer['text']} {event.text}".strip()
-            else:
-                await flush()
-                buffer = {"speaker": event.speaker, "text": event.text}
+            text = event.text.strip()
+            if not text:
+                continue
 
-            if event.speech_final:
-                await flush()
+            async with session_factory() as db:
+                await ScribeDomainServices(db).append_segment(
+                    scribe_session_id=session_id,
+                    sequence_index=seq,
+                    content=text,
+                    speaker_label=event.speaker,
+                    word_count=len(text.split()),
+                )
+                await db.commit()
+            try:
+                await websocket.send_json(
+                    {"type": "segment", "index": seq, "speaker": event.speaker, "text": text}
+                )
+            except Exception:
+                pass
+            seq += 1
 
     drain_task = asyncio.create_task(drain())
 
