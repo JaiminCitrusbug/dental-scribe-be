@@ -42,6 +42,7 @@ jobs:
           docker logs --tail 100 dental-scribe-be
           exit 1
 
-      - name: Prune dangling images
+      - name: Prune old backend images
         if: always()
-        run: docker image prune -f
+        # Label-scoped so a simultaneous frontend deploy is never affected.
+        run: docker image prune -f --filter "label=app=dental-scribe-be"

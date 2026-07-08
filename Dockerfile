@@ -1,5 +1,7 @@
 FROM python:3.12-slim
 
+LABEL app=dental-scribe-be
+
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
